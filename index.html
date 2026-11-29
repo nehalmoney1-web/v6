@@ -111,6 +111,15 @@ button:focus-visible,textarea:focus-visible{outline:2px solid var(--gold);outlin
 <aside class="lc">
 <div class="lhead"><h2 style="margin:0"><span class="dot"></span>Live prices (TradingView)</h2><button id="relive" style="margin:0">Refresh live prices</button><span class="small">Live prices show when this page is on Netlify or opened in your browser. Numbers below the live boxes are from the v6 sheet.</span></div>
 <div class="live" id="live"></div>
+<div class="card" style="margin-top:14px">
+<h2 style="margin:0 0 4px"><span class="dot" id="fdot" style="background:var(--neu)"></span>Wires live feed (TradingView)</h2>
+<p class="small" id="fstat">Connecting…</p>
+<p class="small" style="margin:6px 0 0">The wire boxes for Gold, Dollar, Oil, VIX and Treasury yields read TradingView every 2 seconds. No key needed. DXY = TVC:DXY. Gold = OANDA:XAUUSD spot (Feb GCG7 is shown when you click Gold, 10 min delayed). Oil = FX:UKOIL (TradingView does not give BlackBull Brent Cash to pages, so it can be about $1 away from the BlackBull box). VIX = TVC:VIX. Change % = against the last close.</p>
+</div>
+<div class="card" style="margin-top:14px">
+<h2 style="margin:0 0 6px">Last 1 hour: what changed</h2>
+<div id="hour"><p class="small">Waiting for live prices.</p></div>
+</div>
 <p class="small" style="margin:10px 0 4px">Live boxes: dollar index is Pepperstone USDX (follows TVC:DXY within about 0.02). VIX is Pepperstone's VIX feed, which follows VIX futures, so it can differ from cash VIX. Yields are in the daily FRED table below. TradingView does not allow TVC:DXY, TVC:US10Y, TVC:US02Y, cash VIX or COMEX futures in free boxes.</p>
 <div class="card" style="padding:8px 10px;margin-top:10px"><div id="daily"></div><p class="small" style="margin:4px 6px">Daily data changes once a day, when FRED publishes. Check the date on DFII10 for your freshness rule.</p></div>
 <div class="figs" id="figs"></div>
@@ -224,7 +233,7 @@ function draw() {
   const W = fig.clientWidth, H = fig.clientHeight, {N, E} = G;
   const xs = [.01,.185,.36,.535,.70,.85].map(f => f * W);
   const w = Math.max(120, Math.min(176, W * .145)), h = 58;
-  const box = k => { const n = N[k], bw = n.big ? w * 1.0 : w, bh = n.big ? (k === 'gate' ? 90 : 76) : h; return {x:xs[n.c], y:Math.max(4, Math.min(H - bh - 4, n.y * H - bh / 2)), w:bw, h:bh}; };
+  const box = k => { const n = N[k], bw = n.big ? w * 1.0 : w, bh = n.big ? (k === 'gate' || n.val.includes(':') ? 90 : 76) : h; return {x:xs[n.c], y:Math.max(4, Math.min(H - bh - 4, n.y * H - bh / 2)), w:bw, h:bh}; };
   const B = {}; for (const k in N) B[k] = box(k);
   const lit = k => !sel || k === sel || E.some(([a,b]) => (a === sel && b === k) || (b === sel && a === k));
   let lines = '', nodes = '';
@@ -327,6 +336,7 @@ function page() {
   $('sub').textContent = plain(g.action);
   const f = [['Gold', short(D.gold).replace(/^[A-Z]+\d?\s/,'')], ['DXY', short(sig('dxy').now)], ['Real yield'+(G.N.dfii.tone==='stale'?' (old)':''), short(sig('dfii10').now)], ['10-year', short(rate('10-year').now)],
     ['VIX', short(rate('vix').now)], ['Brent', short(sig('oil').now)], ['Score', be + ' bear / ' + bu + ' bull']];
+  liveFigs(f);
   $('figs').innerHTML = f.map(([l, v]) => `<div class="fg"><span>${esc(l)}</span><b class="num">${esc(v)}</b></div>`).join('');
   const now = Date.now(), reds = (D.calendar || []).map(c => ({c, t: when(c)})).filter(x => x.t && x.t > now && /red/i.test(x.c.impact)).sort((a, b) => a.t - b.t);
   const nx = reds[0], hrs = nx ? (nx.t - now) / 36e5 : 0;
@@ -341,7 +351,7 @@ function page() {
   $('src').textContent = 'Data time: ' + plain(D.as_of) + '. Sources: ' + plain(D.sources);
 }
 
-function all() { G = build(); if (sel && !G.N[sel]) sel = null; draw(); detail(); page(); }
+function all() { G = build(); liveApply(G.N); if (sel && !G.N[sel]) sel = null; draw(); detail(); page(); }
 
 svg.addEventListener('click', e => { const g = e.target.closest('.node'); if (g) { const k = g.dataset.k; sel = sel === k ? null : k; cur = k; draw(); detail(); if (window.innerWidth < 900) $('detail').scrollIntoView({behavior:'smooth'}); } });
 svg.addEventListener('keydown', e => { const g = e.target.closest('.node'); if (g && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); const k = g.dataset.k; sel = sel === k ? null : k; cur = k; draw(); detail(); svg.querySelector(`[data-k="${sel}"]`)?.focus(); } });
@@ -353,6 +363,106 @@ $('load').addEventListener('click', () => {
 });
 $('reset').addEventListener('click', () => { D = SEED; try { localStorage.removeItem('v6grid'); } catch (e) {} all(); $('msg').textContent = 'Back to built-in data: ' + plain(SEED.date); });
 
+
+// ===== Live wires feed (TradingView scanner, no key) =====
+const TV = {gold:'OANDA:XAUUSD', gc:'COMEX:GCG2027', dxy:'TVC:DXY', brent:'FX:UKOIL', vix:'TVC:VIX', y10:'TVC:US10Y', y2:'TVC:US02Y'};
+const Q = {}; let lastOk = 0, lastErr = '', lastMove = 0, prevSig = '';
+const LS = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
+let HIST = LS('v6hist2') || []; // [{t, gold, dxy, brent, vix, y10}] one per minute, 3 hours
+const f2 = (v, n) => Number(v).toLocaleString('en-US', {minimumFractionDigits:n, maximumFractionDigits:n});
+const pc = c => (c >= 0 ? '+' : '') + Number(c).toFixed(2) + '%';
+const p1 = c => (c >= 0 ? '+' : '') + Number(c).toFixed(1) + '%';
+const has = k => Q[k] && isFinite(Q[k].p);
+async function poll() {
+  try {
+    const r = await fetch('https://scanner.tradingview.com/global/scan', {method:'POST', body:JSON.stringify({symbols:{tickers:Object.values(TV)}, columns:['close','change','update_mode']})});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    for (const row of j.data || []) { const k = Object.keys(TV).find(x => TV[x] === row.s); if (k && row.d[0] != null) Q[k] = {p:row.d[0], c:row.d[1] || 0, mode:row.d[2]}; }
+    lastOk = Date.now(); lastErr = '';
+    const sig = Object.keys(Q).map(k => Q[k].p).join('|');
+    if (sig !== prevSig) { prevSig = sig; lastMove = Date.now(); redraw(); }
+  } catch (e) { lastErr = e.message; }
+  status();
+}
+function redraw() { G = build(); liveApply(G.N); if (sel && !G.N[sel]) sel = null; draw(); if (['gold','dxy','oil','risk','yld','gate'].includes(cur)) detail(); page(); hourBox(); }
+function toneUpGood(c, lim) { return Math.abs(c) < lim ? 'mixed' : c > 0 ? 'bullish' : 'bearish'; }
+function liveApply(N) {
+  if (has('gold')) { const g = Q.gold; N.gold.label = 'GOLD SPOT (live)'; N.gold.val = f2(g.p, 2) + ': ' + pc(g.c); N.gold.tone = toneUpGood(g.c, .1);
+    N.gold.rows = [['Gold spot (live, OANDA)', f2(g.p, 2) + ' · ' + pc(g.c) + ' vs last close']].concat(has('gc') ? [['Feb gold GCG7 (10 min delay)', f2(Q.gc.p, 1) + ' · ' + pc(Q.gc.c)]] : []).concat(N.gold.rows); }
+  if (has('dxy')) { const d = Q.dxy; N.dxy.val = f2(d.p, 3) + ' ' + pc(d.c); N.dxy.tone = toneUpGood(-d.c, .05);
+    N.dxy.rows = [['DXY (live, TVC:DXY)', f2(d.p, 3) + ' · ' + pc(d.c) + ' vs last close']].concat(N.dxy.rows); }
+  if (has('brent')) { const b = Q.brent; N.oil.val = '$' + f2(b.p, 2) + ' ' + pc(b.c);
+    N.oil.rows = [['Brent (live, FX:UKOIL)', '$' + f2(b.p, 2) + ' · ' + pc(b.c) + ' vs last close']].concat(N.oil.rows); }
+  if (has('vix')) { const v = Q.vix; N.risk.val = 'VIX ' + f2(v.p, 2) + ' ' + p1(v.c);
+    N.risk.rows = [['VIX (live, TVC:VIX)', f2(v.p, 2) + ' · ' + pc(v.c) + ' vs last close']].concat(N.risk.rows); }
+  if (has('y10')) { const y = Q.y10; N.yld.val = '10y ' + f2(y.p, 3) + '%'; N.yld.tone = toneUpGood(-y.c, .3);
+    N.yld.rows = [['10-year (live, TVC:US10Y)', f2(y.p, 3) + '% · ' + pc(y.c) + ' vs last close']].concat(has('y2') ? [['2-year (live, TVC:US02Y)', f2(Q.y2.p, 3) + '% · ' + pc(Q.y2.c)]] : []).concat(N.yld.rows); }
+  const fl = (D.flip || []).map(plain).join(' '), m = fl.match(/DXY back below ([\d.]+)/i);
+  if (has('dxy') && m && Q.dxy.p < parseFloat(m[1]) && (D.gate?.tone || '') === 'bearish') {
+    N.gate.val = 'FLIP CHECK: DXY below ' + m[1]; N.gate.tone = 'mixed';
+    N.gate.rows = [['LIVE', 'DXY is now ' + f2(Q.dxy.p, 3) + ', below ' + m[1] + '. The sheet said this can flip to lean BULLISH. Check news before trading.']].concat(N.gate.rows);
+  }
+}
+function liveFigs(f) {
+  for (const r of f) {
+    if (r[0] === 'Gold' && has('gold')) r[1] = f2(Q.gold.p, 2);
+    if (r[0] === 'DXY' && has('dxy')) r[1] = f2(Q.dxy.p, 3);
+    if (r[0] === 'Brent' && has('brent')) r[1] = '$' + f2(Q.brent.p, 2);
+    if (r[0] === 'VIX' && has('vix')) r[1] = f2(Q.vix.p, 2);
+    if (r[0] === '10-year' && has('y10')) r[1] = f2(Q.y10.p, 3) + '%';
+  }
+}
+function status() {
+  const st = $('fstat'), dot = $('fdot');
+  if (lastErr && Date.now() - lastOk > 10e3) { st.textContent = 'Cannot reach TradingView (' + lastErr + '). Trying again every 2 seconds.'; dot.style.background = 'var(--bear)'; return; }
+  if (!lastOk) { st.textContent = 'Connecting…'; return; }
+  const quiet = Date.now() - lastMove > 5 * 6e4;
+  st.textContent = (quiet ? 'Connected. Prices not moving (market closed or very quiet). ' : 'LIVE. ') + 'Last check ' + new Date(lastOk).toLocaleTimeString('en-GB') + (lastMove ? ' · last price change ' + new Date(lastMove).toLocaleTimeString('en-GB') : '');
+  dot.style.background = quiet ? 'var(--mix)' : 'var(--bull)';
+}
+const HK = ['dxy','gold','brent','vix','y10'];
+function sample() {
+  if (!lastOk) return;
+  const now = Date.now(), m = Math.floor(now / 6e4) * 6e4, row = {t:m};
+  for (const k of HK) if (has(k)) row[k] = Q[k].p;
+  if (HIST.length && HIST[HIST.length - 1].t === m) HIST[HIST.length - 1] = row; else HIST.push(row);
+  HIST = HIST.filter(r => r.t > now - 3 * 36e5);
+  LS('v6hist2', HIST);
+}
+function hourBox() {
+  const now = Date.now(), old = HIST.filter(r => r.t <= now - 55 * 6e4 && r.t >= now - 75 * 6e4).pop();
+  const nm = {gold:'Gold spot', dxy:'Dollar (DXY)', brent:'Brent oil', vix:'VIX (fear)', y10:'10-year yield'}, dp = {gold:2, dxy:3, brent:2, vix:2, y10:3};
+  const lim = {gold:.1, dxy:.05, brent:.3, vix:2, y10:.3};
+  const mean = (k, c) => {
+    if (Math.abs(c) < lim[k]) return ['Flat', 'vn'];
+    if (k === 'dxy') return c > 0 ? ['Dollar UP = pressure on gold', 'vb'] : ['Dollar DOWN = helps gold', 'vg'];
+    if (k === 'gold') return c > 0 ? ['Buyers in control', 'vg'] : ['Sellers in control', 'vb'];
+    if (k === 'y10') return c > 0 ? ['Yields UP = pressure on gold', 'vb'] : ['Yields DOWN = helps gold', 'vg'];
+    if (k === 'vix') return c > 0 ? ['Fear rising = watch for big moves', 'vn'] : ['Fear falling = calmer market', 'vn'];
+    return c > 0 ? ['Oil UP = more inflation fear', 'vb'] : ['Oil DOWN = less inflation fear', 'vg'];
+  };
+  let rows = '';
+  for (const k of HK) {
+    if (!has(k)) continue; const p = Q[k].p;
+    if (!old || old[k] == null) { rows += `<tr><td>${nm[k]}</td><td class="n">${f2(p, dp[k])}</td><td colspan="2" class="small">Needs 1 hour of data. Keep the page open.</td></tr>`; continue; }
+    const c = (p / old[k] - 1) * 100, [w, cl] = mean(k, c);
+    rows += `<tr><td>${nm[k]}</td><td class="n">${f2(p, dp[k])}</td><td class="n ${cl}">${pc(c)}</td><td class="${cl}">${w}</td></tr>`;
+  }
+  let agree = '';
+  if (old && old.dxy != null && old.gold != null && has('dxy') && has('gold')) {
+    const cd = (Q.dxy.p / old.dxy - 1) * 100, cg = (Q.gold.p / old.gold - 1) * 100;
+    if (Math.abs(cd) >= .05 && Math.abs(cg) >= .1) agree = (cd > 0) !== (cg > 0) ? '<p class="small vg">Normal: gold and dollar move opposite. The dollar is driving gold.</p>' : '<p class="small vb">Unusual: gold and dollar move the same way. Something else drives gold (fear, big flows, news). Be careful.</p>';
+  }
+  const ev = (D.calendar || []).map(c => ({c, t:when(c)})).filter(x => x.t);
+  const past = ev.filter(x => x.t <= now && x.t > now - 36e5), next = ev.filter(x => x.t > now && x.t <= now + 36e5);
+  const li = (x, w) => `<li><span class="tag" style="background:${/red/i.test(x.c.impact) ? HEX.bearish : HEX.mixed};margin-right:6px">${/red/i.test(x.c.impact) ? 'RED' : 'ORANGE'}</span>${w} ${esc(x.c.time)} · ${esc(plain(x.c.event))}</li>`;
+  const news = past.length || next.length ? `<ul style="margin:6px 0 0;padding-left:18px">${past.map(x => li(x, 'Came out')).join('')}${next.map(x => li(x, 'Coming')).join('')}</ul>` : '<p class="small">No news in the last hour or the next hour (from the loaded calendar). Jobs, CPI and other data only change at news times.</p>';
+  $('hour').innerHTML = (rows ? `<div class="scroll"><table><tr><th>Item</th><th class="n">Now</th><th class="n">1h change</th><th>Meaning</th></tr>${rows}</table></div>` : '<p class="small">Waiting for live prices.</p>') + agree + `<h3 style="font:600 15px Inter;margin:12px 0 0">News</h3>${news}`;
+}
+poll(); setInterval(poll, 2000);
+setInterval(() => { sample(); hourBox(); }, 15000);
+setTimeout(() => { sample(); hourBox(); }, 3000);
 
 const LIVE = [['PEPPERSTONE:USDX','Dollar index'],['OANDA:XAUUSD','Gold spot'],['BLACKBULL:BRENT','Brent'],['PEPPERSTONE:VIX','VIX'],['CAPITALCOM:NAS100','Nasdaq 100'],['OANDA:XAGUSD','Silver spot']];
 function mountLive() {
